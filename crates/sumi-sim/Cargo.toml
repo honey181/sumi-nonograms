@@ -1,0 +1,10 @@
+[package]
+name = "sumi-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sumi-core = { path = "../sumi-core" }
+minifb = "0.28"
+serde_json.workspace = true

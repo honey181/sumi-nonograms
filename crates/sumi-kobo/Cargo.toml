@@ -1,0 +1,8 @@
+[package]
+name = "sumi-kobo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sumi-core = { path = "../sumi-core" }

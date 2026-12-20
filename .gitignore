@@ -1,0 +1,15 @@
+/target
+/data
+/.toolchain
+/kobo-release
+*.pgm
+*.ppm
+*.png
+!docs/screenshots/*.png
+*.log
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

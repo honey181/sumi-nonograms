@@ -1,0 +1,40 @@
+SUMI NONOGRAMS - KOBO LIBRA COLOUR INSTALL GUIDE
+===============================================
+
+PREREQUISITE
+------------
+Install NickelMenu on your Kobo Libra Colour if you do not already have it:
+  1. Download `KoboRoot.tgz` from https://pgaskin.net/NickelMenu/
+  2. Connect your Kobo over USB and copy `KoboRoot.tgz` into `.kobo/`.
+  3. Safely eject and let the Kobo reboot once.
+
+INSTALLING SUMI NONOGRAMS
+-------------------------
+1. Connect your Kobo Libra Colour over USB.
+2. Copy the `.adds` folder from `kobo-release/` to the root of your Kobo drive (`KOBOeReader`), merging folders when prompted. This installs:
+     - `.adds/sumi/sumi-kobo`   (ARMv7 binary)
+     - `.adds/sumi/sumi.sh`     (NickelMenu launcher)
+     - `.adds/sumi/nickel.sh`   (returns to Nickel on exit)
+     - `.adds/nm/sumi`          (NickelMenu entry)
+3. Safely eject your Kobo and open `NickelMenu -> Sumi Nonograms`.
+
+PREVENT KOBO FROM INDEXING `.adds` (OPTIONAL)
+---------------------------------------------
+In `.kobo/Kobo/Kobo eReader.conf`, under `[FeatureSettings]`, check that you have:
+  ExcludeSyncFolders=(\\.(?!kobo|adobe).*?|([^.][^/]*/)+\\..+)
+(If you already run KOReader or Plato, this is usually already set.)
+
+NOTES
+-----
+- Metapen M2: Open `Settings -> Pen` and select `Metapen M2` so the thumb button erases and the back/tail end fills solid black. You can adjust pencil width (`0.10-1.00 mm`) and fill threshold (`5%-100%` color-in fill and line out-and-back fill) with the sliders or keypad.
+- Physical buttons (`Settings -> Buttons`):
+  - Top: Tap = Undo | Double-Tap = Refresh | Hold = Raw Pencil
+  - Bottom: Tap = Redo | Double-Tap = Reset Zoom | Hold = Full Peek
+- Rotation (`Settings -> Buttons`): 4-way auto-rotation is enabled by default and adjusts screen layout, stylus/touch axes, and button order automatically.
+- Folders & multi-select: Built-in puzzles start in `Starter Folio`. Hold any puzzle or folder card (or tap `Manage`) to select multiple items at once.
+- Sideloading `.non` files: Tap `Exit` (or `Menu -> Exit to Kobo`) first before plugging into a PC over USB—while Sumi is open, Nickel is paused so USB only charges. Once back in Kobo's home screen, drop `.non` files (or subfolders of them) into `.adds/sumi/data/library/`. Subfolders appear as folders inside the app.
+- Frontlight & Sleep: Tap `Light` in the Library header (or `Menu -> Frontlight & Sleep` inside a puzzle) to adjust frontlight brightness, ComfortLight PRO warmth, or put the Kobo to sleep immediately. You can optionally enable left-edge vertical frontlight swiping or disable SleepCover auto-sleep (helpful if a magnetic stylus or stand trips the cover sensor) under `Settings -> Buttons`.
+- Browse Online: Sumi keeps Wi-Fi off while solving to save battery and connects automatically when you open Browse Online (using any Wi-Fi network already saved in Kobo Settings). Tapping `Search` or `Apply Filters` after an offline error retries Wi-Fi automatically.
+- Sleep & Auto-Sleep: Press Power, tap `Sleep Now` inside the Frontlight popover, close your SleepCover (if enabled), or let Auto-Sleep (`Settings -> Grid`, default 10 min) suspend the device. Page-turn buttons, Power, or opening the SleepCover wake it back up. At 10% battery or lower, Sumi shows a low-battery badge and flushes active progress to disk with `.bak` backup files.
+- Returning to Kobo: Tap `Exit` in the Library header or `Menu -> Exit to Kobo` inside a puzzle to return to Nickel without rebooting.
+- Log file: Diagnostics for the current session are written to `.adds/sumi/sumi.log` (overwritten each launch).
