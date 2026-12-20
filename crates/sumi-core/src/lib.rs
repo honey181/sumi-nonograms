@@ -1943,6 +1943,7 @@ Not another cat</a></td>
             diff_rating: None,
             added_at: 0,
             built_in: false,
+            source_url: None,
             disk_folder: None,
         };
         let huge_doc = PuzzleDoc::new(&huge.id, huge.width, huge.height);
@@ -2611,6 +2612,7 @@ Not another cat</a></td>
             added_at: 0,
             disk_folder: None,
             built_in: false,
+            source_url: None,
             width: 100,
             height: 100,
             row_clues: vec![vec![1; 50]; 100],
@@ -3122,5 +3124,133 @@ Not another cat</a></td>
         p2.finish(&mut doc, &layout, &prefs);
         assert_eq!(doc.cell(7, 7), CellState::Empty, "parallel slashes must NOT snap to X");
         assert_eq!(doc.strokes.len(), strokes_before + 2);
+    }
+
+    #[test]
+    fn factory_reset_solved_history_redownload_and_online_solved_filter() {
+        use crate::app::{Screen, SumiApp};
+        use crate::online::{redownload_import_for, DirectImport, SolvedFilter};
+        use crate::prefs::ColorTheme;
+        use crate::render::{Renderer, SettingsResetModal};
+        use crate::render_stats::StatsClick;
+        use crate::stats::{LocalDateTime, StatsScope};
+
+        let tmp = std::env::temp_dir().join("sumi_test_factory_history_filter");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Default Reset modal keeps wipe_history UNCHECKED by default.
+        assert!(!SettingsResetModal::default().wipe_history);
+
+        // 2. SolvedFilter cycles Any -> Unsolved -> SolvedOnly -> Any and filters accurately.
+        let sf = SolvedFilter::Any;
+        assert!(sf.matches(false) && sf.matches(true));
+        let sf = sf.next();
+        assert_eq!(sf, SolvedFilter::Unsolved);
+        assert!(sf.matches(false) && !sf.matches(true));
+        let sf = sf.next();
+        assert_eq!(sf, SolvedFilter::SolvedOnly);
+        assert!(!sf.matches(false) && sf.matches(true));
+        assert_eq!(sf.next(), SolvedFilter::Any);
+
+        // 3. redownload_import_for resolves WebPBN, Hanjie-Star URL & legacy hex ID, and .non URL.
+        assert_eq!(
+            redownload_import_for("webpbn-21011", None),
+            Some(DirectImport::WebPbn(21011))
+        );
+        assert_eq!(
+            redownload_import_for(
+                "hanjiestar-5f101ddff4082d0001aae5c3",
+                Some("https://www.hanjie-star.com/en-us/picross-puzzles/taureau/5f101ddff4082d0001aae5c3")
+            ),
+            Some(DirectImport::HanjieStar {
+                id_hex: "5f101ddff4082d0001aae5c3".into(),
+                url: "https://www.hanjie-star.com/en-us/picross-puzzles/taureau/5f101ddff4082d0001aae5c3".into(),
+            })
+        );
+        assert_eq!(
+            redownload_import_for("hanjiestar-5f101ddff4082d0001aae5c3", None),
+            Some(DirectImport::HanjieStar {
+                id_hex: "5f101ddff4082d0001aae5c3".into(),
+                url: "https://www.hanjie-star.com/en-us/picross-puzzles/p/5f101ddff4082d0001aae5c3".into(),
+            })
+        );
+        assert_eq!(
+            redownload_import_for(
+                "nonogramdb-gnonograms-42",
+                Some("https://raw.githubusercontent.com/Sprunth/nonogram-db/master/db/gnonograms/42.non")
+            ),
+            Some(DirectImport::NonUrl(
+                "https://raw.githubusercontent.com/Sprunth/nonogram-db/master/db/gnonograms/42.non".into()
+            ))
+        );
+        assert_eq!(redownload_import_for("local-custom", None), None);
+
+        // 4. Populate app state with a solved starter, a removed starter, a custom folder,
+        //    a solved WebPBN record with source_url, and changed preferences.
+        let mut app = SumiApp::new(tmp.clone());
+        let mut renderer = Renderer::new();
+        let today = LocalDateTime::from_ymd_hms(2026, 12, 20, 12, 0, 0);
+        app.set_local_time(today);
+        app.prefs.color_theme = ColorTheme::BlueprintIndigo;
+        app.meta.create_folder("Travel", &tmp);
+        let starter_id = app.puzzles[0].id.clone();
+        let mut starter_doc = PuzzleDoc::new(&starter_id, 5, 5);
+        starter_doc.elapsed_secs = 95;
+        app.stats
+            .record_solve(&app.puzzles[0], &starter_doc, 1_700_000_000, "2026-12-20");
+        app.meta.mark_solved(&starter_id);
+        app.meta.removed_builtin_ids.insert(starter_id.clone());
+
+        let mut web_p = app.puzzles[1].clone();
+        web_p.id = "webpbn-4242".into();
+        web_p.title = "Saved Cat".into();
+        web_p.built_in = false;
+        web_p.source_url = Some("https://webpbn.com/play.cgi?id=4242".into());
+        let mut web_doc = PuzzleDoc::new("webpbn-4242", web_p.width, web_p.height);
+        web_doc.elapsed_secs = 210;
+        app.stats
+            .record_solve(&web_p, &web_doc, 1_700_000_500, "2026-12-20");
+        app.meta.mark_solved("webpbn-4242");
+        app.reload_all_puzzles();
+        assert_eq!(app.puzzles.len(), 7);
+
+        // Render Solved History tab -> must surface Open (present), Restore (deleted starter), Redownload (webpbn)!
+        let hits = renderer.render_stats_page(
+            &app.stats,
+            StatsScope::History,
+            &today,
+            &app.puzzles,
+            0,
+            false,
+            None,
+        );
+        assert!(hits.iter().any(|h| h.id == StatsClick::RestoreStarter(starter_id.clone())));
+        assert!(hits.iter().any(|h| h.id == StatsClick::Redownload("webpbn-4242".into())));
+
+        // 5. Factory Reset with wipe_history = FALSE restores all 8 starters, resets prefs & folders,
+        //    AND preserves stats.records + meta.solved_ids!
+        std::fs::write(tmp.join("library").join("extra.non"), "width 2\nheight 2\nrows\n2\n0\ncolumns\n1\n1\n").unwrap();
+        app.factory_reset(false);
+        assert_eq!(app.screen, Screen::Index);
+        assert_eq!(app.prefs.color_theme, ColorTheme::SignalVermilion);
+        assert_eq!(app.puzzles.len(), 8);
+        assert!(!app.meta.folders.iter().any(|f| f == "Travel"));
+        assert!(!tmp.join("library").join("extra.non").exists());
+        assert!(app.stats.records.contains_key("webpbn-4242"));
+        assert_eq!(
+            app.stats.records.get("webpbn-4242").and_then(|r| r.source_url.as_deref()),
+            Some("https://webpbn.com/play.cgi?id=4242")
+        );
+        assert!(app.meta.is_solved("webpbn-4242"));
+
+        // 6. Factory Reset with wipe_history = TRUE wipes stats and solved_ids too!
+        app.factory_reset(true);
+        assert!(app.stats.records.is_empty());
+        assert!(app.stats.daily.is_empty());
+        assert!(app.meta.solved_ids.is_empty());
+        assert_eq!(app.puzzles.len(), 8);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -6,9 +6,9 @@ use crate::library::{
     LocalStatusFilter,
 };
 use crate::online::{
-    entry_display_label, load_local_library, remove_library_puzzle_file, spawn_catalog_search,
-    spawn_fetch_batch, spawn_fetch_direct, spawn_fetch_entry, BrowseQuery, CatalogEntry,
-    OnlineEvent,
+    entry_display_label, load_local_library, redownload_import_for, remove_library_puzzle_file,
+    spawn_catalog_search_with_solved, spawn_fetch_batch, spawn_fetch_direct, spawn_fetch_entry,
+    BrowseQuery, CatalogEntry, DirectImport, OnlineEvent, OnlineSource,
 };
 use crate::prefs::{
     ButtonDoubleTapAction, ButtonHoldAction, ButtonTapAction, ClockMode, ColorTheme, DesignStyle,
@@ -19,7 +19,7 @@ use crate::puzzle::{starter_folio, Puzzle};
 use crate::render::{
     FoldersClick, HitRegion, IndexClick, KeyboardLayer, LightModalClick,
     LightSliderTarget, MenuAction, OnlineClick, PrefClick, PrefKeypad, PrefsTab, RefreshKind,
-    RefreshRequest, Renderer, SliderTarget,
+    RefreshRequest, Renderer, SettingsResetModal, SliderTarget,
 };
 use crate::render_library::{FolderPrompt, ManageModal};
 use crate::render_stats::StatsClick;
@@ -90,6 +90,7 @@ pub struct SumiApp {
     pub screen_size: ScreenSize,
     pub prefs_tab: PrefsTab,
     pub stats_scope: StatsScope,
+    pub stats_history_page: usize,
     pub local_time: LocalDateTime,
     pub battery: Option<BatteryStatus>,
     /// Platform hardware note shown under the Rotation setting (e.g. tilt-sensor event count).
@@ -129,7 +130,7 @@ pub struct SumiApp {
     menu_confirm_remove: bool,
     puzzle_modal: Option<ManageModal>,
     confirm_clear_history: bool,
-    settings_reset_modal: Option<bool>,
+    settings_reset_modal: Option<SettingsResetModal>,
     pub pref_keypad: Option<PrefKeypad>,
     active_slider: Option<(SliderTarget, i32, i32)>,
 
@@ -161,6 +162,7 @@ pub struct SumiApp {
 
     online_rx: Option<Receiver<OnlineEvent>>,
     online_status: Option<String>,
+    pending_history_redownload: Option<DirectImport>,
 
     top_btn: ButtonTracker,
     bottom_btn: ButtonTracker,
@@ -239,6 +241,7 @@ impl SumiApp {
             screen_size,
             prefs_tab: PrefsTab::Pen,
             stats_scope: StatsScope::AllTime,
+            stats_history_page: 0,
             local_time: LocalDateTime::now(),
             battery: None,
             local_query: LocalQuery::default(),
@@ -299,6 +302,7 @@ impl SumiApp {
             check_message: None,
             online_rx: None,
             online_status: None,
+            pending_history_redownload: None,
             top_btn: ButtonTracker::default(),
             bottom_btn: ButtonTracker::default(),
             index_hits: Vec::new(),
@@ -422,13 +426,129 @@ impl SumiApp {
         std::mem::take(&mut self.wifi_retry_requested)
     }
 
+    /// Returns `true` when the active screen needs Wi-Fi radio power (Browse Online or History redownload).
+    pub fn needs_wifi(&self) -> bool {
+        matches!(self.screen, Screen::Online)
+            || (matches!(self.screen, Screen::Statistics { .. })
+                && (self.online_rx.is_some() || self.pending_history_redownload.is_some()))
+    }
+
     /// Cancels an in-flight online search while Wi-Fi reconnects asynchronously.
     pub fn cancel_online_request_for_wifi(&mut self, msg: &str) {
         self.online_rx = None;
         self.online_status = Some(msg.to_string());
-        if matches!(self.screen, Screen::Online) {
+        if matches!(self.screen, Screen::Online | Screen::Statistics { .. }) {
             self.mark_full_refresh(RefreshKind::CleanPartial);
         }
+    }
+
+    /// Resumes a pending online search or Solved History redownload once async Wi-Fi finishes connecting.
+    pub fn on_wifi_ready(&mut self, connected: bool) {
+        match self.screen {
+            Screen::Online => {
+                if connected {
+                    self.trigger_catalog_search();
+                } else {
+                    self.set_online_status_message("Wi-Fi unavailable — connect in Kobo Settings first");
+                }
+            }
+            Screen::Statistics { .. } => {
+                if connected {
+                    if let Some(target) = self.pending_history_redownload.clone() {
+                        let next_num = self.puzzles.len() as u32 + 1;
+                        self.online_status = Some("Redownloading from history...".into());
+                        self.online_rx = Some(spawn_fetch_direct(
+                            target,
+                            self.data_dir.clone(),
+                            next_num,
+                            false,
+                            false,
+                        ));
+                        self.mark_full_refresh(RefreshKind::CleanPartial);
+                    }
+                } else {
+                    self.pending_history_redownload = None;
+                    self.online_status =
+                        Some("Wi-Fi unavailable — connect in Kobo Settings first".into());
+                    self.mark_full_refresh(RefreshKind::CleanPartial);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Resets sheets, downloaded puzzles, custom folders, and preferences back to a fresh install.
+    /// Statistics and solved history are preserved unless `wipe_history` is explicitly checked.
+    pub fn factory_reset(&mut self, wipe_history: bool) {
+        self.active_gesture = None;
+        self.online_rx = None;
+        self.online_status = None;
+        self.pending_history_redownload = None;
+        self.doc_dirty_since_ms = None;
+        self.pending_solved_modal = None;
+        self.menu_open = false;
+        self.menu_confirm_reset = false;
+        self.menu_confirm_remove = false;
+        self.puzzle_modal = None;
+        self.manage_modal = None;
+        self.manage_mode = false;
+        self.selected_ids.clear();
+        self.selected_folders.clear();
+        self.folder_prompt = None;
+        self.folder_prompt_return_index = false;
+        self.confirm_delete_folder = None;
+        self.confirm_clear_history = false;
+        self.settings_reset_modal = None;
+        self.pref_keypad = None;
+        self.active_slider = None;
+        self.local_filters_open = false;
+        self.local_keyboard_open = false;
+        self.browse_filters_open = false;
+        self.browse_keyboard_open = false;
+        self.browse_entries.clear();
+        self.browse_loaded_once = false;
+        self.viewport.reset();
+
+        // Wipe local sheets and downloaded/sideloaded library directories cleanly.
+        for sub in ["sheets", "library"] {
+            let dir = self.data_dir.join(sub);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            let _ = std::fs::create_dir_all(&dir);
+        }
+
+        // Reset preferences to defaults.
+        self.prefs.reset_to_defaults();
+        self.save_prefs();
+
+        // Preserve permanent solved history unless explicitly requested to wipe.
+        let preserved_solved = if wipe_history {
+            HashSet::new()
+        } else {
+            self.meta.solved_ids.clone()
+        };
+        self.meta = LibraryMeta::default();
+        self.meta.solved_ids = preserved_solved;
+
+        if wipe_history {
+            self.stats.clear();
+            self.save_stats();
+            self.stats_dirty = false;
+        }
+
+        let (puzzles, docs) =
+            load_all_puzzles_and_docs(&self.data_dir, &mut self.meta, self.prefs.design_style);
+        self.puzzles = puzzles;
+        self.docs = docs;
+        self.meta.ensure_starter_folder(&self.puzzles);
+        self.save_meta();
+
+        self.local_query = LocalQuery::default();
+        self.index_page = 0;
+        self.stats_history_page = 0;
+        self.screen = Screen::Index;
+        self.mark_full_refresh(RefreshKind::FullClean);
     }
 
     /// Syncs the monotonic millisecond clock BEFORE dispatching a batch of hardware input events
@@ -1195,7 +1315,7 @@ impl SumiApp {
         }
     }
 
-    fn reload_all_puzzles(&mut self) {
+    pub(crate) fn reload_all_puzzles(&mut self) {
         let (puzzles, docs) =
             load_all_puzzles_and_docs(&self.data_dir, &mut self.meta, self.prefs.design_style);
         self.puzzles = puzzles;
@@ -1241,12 +1361,16 @@ impl SumiApp {
                 self.data_dir.clone(),
                 next_num,
                 self.browse_query.line_logic_only,
+                true,
             ));
             self.mark_full_refresh(RefreshKind::CleanPartial);
             return;
         }
 
-        let rx = spawn_catalog_search(self.browse_query.clone());
+        let rx = spawn_catalog_search_with_solved(
+            self.browse_query.clone(),
+            self.meta.solved_ids.clone(),
+        );
         self.online_rx = Some(rx);
         self.online_status = Some(format!("Searching {}...", self.browse_query.source.host_label()));
         self.mark_full_refresh(RefreshKind::FullClean);
@@ -1505,6 +1629,9 @@ impl SumiApp {
                 true
             }
             Screen::Statistics { return_to_prefs } => {
+                self.online_rx = None;
+                self.online_status = None;
+                self.pending_history_redownload = None;
                 self.screen = match return_to_prefs {
                     Some(ret) => Screen::Preferences { return_to_puzzle: ret },
                     None => Screen::Index,
@@ -1588,9 +1715,10 @@ impl SumiApp {
                     needs_full_clean = true;
                 }
                 OnlineEvent::PuzzleDownloaded {
-                    mut puzzle,
+                    puzzle: boxed_puzzle,
                     auto_open,
                 } => {
+                    let mut puzzle = *boxed_puzzle;
                     let idx = if let Some(existing) =
                         self.puzzles.iter().position(|p| p.id == puzzle.id)
                     {
@@ -1656,6 +1784,7 @@ impl SumiApp {
 
         if finished {
             self.online_rx = None;
+            self.pending_history_redownload = None;
         }
 
         if let Some(idx) = auto_open_idx {
@@ -1663,7 +1792,7 @@ impl SumiApp {
             return;
         }
 
-        if changed && matches!(self.screen, Screen::Online | Screen::Index) {
+        if changed && matches!(self.screen, Screen::Online | Screen::Index | Screen::Statistics { .. }) {
             self.mark_full_refresh(if needs_full_clean {
                 RefreshKind::FullClean
             } else {
@@ -1760,6 +1889,9 @@ impl SumiApp {
                     if hit.rect.contains(sx, sy) {
                         match hit.id {
                             StatsClick::Back => {
+                                self.online_rx = None;
+                                self.online_status = None;
+                                self.pending_history_redownload = None;
                                 self.screen = match return_to_prefs {
                                     Some(ret) => Screen::Preferences { return_to_puzzle: ret },
                                     None => Screen::Index,
@@ -1769,7 +1901,68 @@ impl SumiApp {
                             StatsClick::SetScope(sc) => {
                                 if self.stats_scope != sc {
                                     self.stats_scope = sc;
+                                    self.stats_history_page = 0;
                                     self.mark_full_refresh(RefreshKind::FullClean);
+                                }
+                            }
+                            StatsClick::HistoryPrevPage => {
+                                if self.stats_history_page > 0 {
+                                    self.stats_history_page -= 1;
+                                    self.mark_full_refresh(RefreshKind::FullClean);
+                                }
+                            }
+                            StatsClick::HistoryNextPage => {
+                                let per = if self.screen_size.is_landscape() { 14 } else { 12 };
+                                let total_pages = self.stats.records.len().max(1).div_ceil(per);
+                                if self.stats_history_page + 1 < total_pages {
+                                    self.stats_history_page += 1;
+                                    self.mark_full_refresh(RefreshKind::FullClean);
+                                }
+                            }
+                            StatsClick::OpenPuzzle(pidx) => {
+                                if pidx < self.puzzles.len() {
+                                    self.online_rx = None;
+                                    self.online_status = None;
+                                    self.pending_history_redownload = None;
+                                    self.open_puzzle(pidx);
+                                }
+                            }
+                            StatsClick::RestoreStarter(id) => {
+                                if self.meta.removed_builtin_ids.remove(&id) {
+                                    self.reload_all_puzzles();
+                                    self.meta.ensure_starter_folder(&self.puzzles);
+                                    self.save_meta();
+                                    self.online_status =
+                                        Some("Restored starter puzzle to Starter Folio.".into());
+                                    self.mark_full_refresh(RefreshKind::FullClean);
+                                }
+                            }
+                            StatsClick::Redownload(id) => {
+                                if self.online_rx.is_none() {
+                                    if self.last_online_failed {
+                                        self.wifi_retry_requested = true;
+                                    }
+                                    if let Some(rec) = self.stats.records.get(&id).cloned() {
+                                        if let Some(target) = redownload_import_for(
+                                            &rec.puzzle_id,
+                                            rec.source_url.as_deref(),
+                                        ) {
+                                            let next_num = self.puzzles.len() as u32 + 1;
+                                            self.pending_history_redownload = Some(target.clone());
+                                            self.online_status = Some(format!(
+                                                "Redownloading \"{}\"...",
+                                                rec.title
+                                            ));
+                                            self.online_rx = Some(spawn_fetch_direct(
+                                                target,
+                                                self.data_dir.clone(),
+                                                next_num,
+                                                false,
+                                                false,
+                                            ));
+                                            self.mark_full_refresh(RefreshKind::CleanPartial);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2781,9 +2974,14 @@ impl SumiApp {
                 self.browse_query.spoiler_free = !self.browse_query.spoiler_free;
                 self.mark_full_refresh(RefreshKind::CleanPartial);
             }
-            OnlineClick::ToggleHideSolved => {
-                self.browse_query.hide_solved = !self.browse_query.hide_solved;
-                self.mark_full_refresh(RefreshKind::CleanPartial);
+            OnlineClick::CycleSolvedFilter => {
+                self.browse_query.solved_filter = self.browse_query.solved_filter.next();
+                if self.browse_query.source == OnlineSource::NonogramDb {
+                    self.browse_query.page = 0;
+                    self.trigger_catalog_search();
+                } else {
+                    self.mark_full_refresh(RefreshKind::CleanPartial);
+                }
             }
             OnlineClick::ResetFilters => {
                 self.browse_query.reset_filters();
@@ -2847,7 +3045,11 @@ impl SumiApp {
                 let batch: Vec<CatalogEntry> = self
                     .browse_entries
                     .iter()
-                    .filter(|e| !self.browse_query.hide_solved || !self.meta.is_solved(e.canonical_id()))
+                    .filter(|e| {
+                        self.browse_query
+                            .solved_filter
+                            .matches(self.meta.is_solved(e.canonical_id()))
+                    })
                     .cloned()
                     .collect();
                 let existing: HashSet<String> = self.puzzles.iter().map(|p| p.id.clone()).collect();
@@ -3667,6 +3869,9 @@ impl SumiApp {
             }
             Screen::Statistics { return_to_prefs } => {
                 if btn == PhysicalButton::Top {
+                    self.online_rx = None;
+                    self.online_status = None;
+                    self.pending_history_redownload = None;
                     self.screen = match return_to_prefs {
                         Some(ret) => Screen::Preferences { return_to_puzzle: ret },
                         None => Screen::Index,
@@ -4169,7 +4374,7 @@ impl SumiApp {
                 return;
             }
             PrefClick::ResetDefaults => {
-                self.settings_reset_modal = Some(false);
+                self.settings_reset_modal = Some(SettingsResetModal::default());
                 self.mark_full_refresh(RefreshKind::FullClean);
                 return;
             }
@@ -4193,16 +4398,43 @@ impl SumiApp {
                 refresh_kind = RefreshKind::FullClean;
             }
             PrefClick::ResetAllDefaults => {
-                if self.settings_reset_modal == Some(true) {
-                    self.prefs.reset_to_defaults();
-                    self.settings_reset_modal = None;
-                    self.viewport.reset();
-                    self.clamp_index_page();
-                    refresh_kind = RefreshKind::FullClean;
-                } else {
-                    self.settings_reset_modal = Some(true);
+                if let Some(mut modal) = self.settings_reset_modal {
+                    if modal.confirm_all_settings {
+                        self.prefs.reset_to_defaults();
+                        self.settings_reset_modal = None;
+                        self.viewport.reset();
+                        self.clamp_index_page();
+                        refresh_kind = RefreshKind::FullClean;
+                    } else {
+                        modal.confirm_all_settings = true;
+                        modal.confirm_factory = false;
+                        self.settings_reset_modal = Some(modal);
+                        self.mark_full_refresh(RefreshKind::CleanPartial);
+                        return;
+                    }
+                }
+            }
+            PrefClick::ToggleFactoryWipeHistory => {
+                if let Some(mut modal) = self.settings_reset_modal {
+                    modal.wipe_history = !modal.wipe_history;
+                    modal.confirm_factory = false;
+                    self.settings_reset_modal = Some(modal);
                     self.mark_full_refresh(RefreshKind::CleanPartial);
-                    return;
+                }
+                return;
+            }
+            PrefClick::FactoryResetApp => {
+                if let Some(mut modal) = self.settings_reset_modal {
+                    if modal.confirm_factory {
+                        self.factory_reset(modal.wipe_history);
+                        return;
+                    } else {
+                        modal.confirm_factory = true;
+                        modal.confirm_all_settings = false;
+                        self.settings_reset_modal = Some(modal);
+                        self.mark_full_refresh(RefreshKind::CleanPartial);
+                        return;
+                    }
                 }
             }
             PrefClick::SetStyle(s) => {
@@ -4545,8 +4777,15 @@ impl SumiApp {
                 );
             }
             Screen::Statistics { .. } => {
-                self.stats_hits =
-                    renderer.render_stats_page(&self.stats, self.stats_scope, &self.local_time);
+                self.stats_hits = renderer.render_stats_page(
+                    &self.stats,
+                    self.stats_scope,
+                    &self.local_time,
+                    &self.puzzles,
+                    self.stats_history_page,
+                    self.online_rx.is_some(),
+                    self.online_status.as_deref(),
+                );
             }
             Screen::Online => {
                 self.online_hits = renderer.render_online_page(

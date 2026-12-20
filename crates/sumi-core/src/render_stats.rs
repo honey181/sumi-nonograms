@@ -1,23 +1,36 @@
 use crate::layout::PixelRect;
+use crate::online::redownload_import_for;
+use crate::puzzle::{starter_folio, Puzzle};
 use crate::render::{FontFace, HitRegion, Renderer, INK_WHITE};
 use crate::stats::{
     format_duration_exact, format_duration_kpi, LocalDateTime, StatsLedger, StatsScope,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatsClick {
     Back,
     SetScope(StatsScope),
+    HistoryPrevPage,
+    HistoryNextPage,
+    OpenPuzzle(usize),
+    RestoreStarter(String),
+    Redownload(String),
 }
 
 impl Renderer {
     /// Renders the Statistics screen in both Portrait (`1264 × 1680`)
-    /// and dedicated 2-column Landscape (`1680 × 1264`) layouts.
+    /// and dedicated 2-column Landscape (`1680 × 1264`) layouts,
+    /// including the browsable paginated Solved History tab.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_stats_page(
         &mut self,
         ledger: &StatsLedger,
         scope: StatsScope,
         today: &LocalDateTime,
+        puzzles: &[Puzzle],
+        history_page: usize,
+        busy: bool,
+        status_message: Option<&str>,
     ) -> Vec<HitRegion<StatsClick>> {
         self.clear_paper();
         let t = self.theme;
@@ -50,21 +63,18 @@ impl Renderer {
             full,
         );
 
-        // Top-right Scope Segmented Switch: [ All Time | 30 Days ]
+        // Top-right Scope Segmented Switch: [ All Time | 30 Days | History ]
         let seg_h = if landscape { 46 } else { 52 };
         let seg_y = (hdr_h - seg_h) / 2;
-        let seg_total_w = 296;
+        let seg_total_w = 396;
         let seg_x0 = sw - 36 - seg_total_w;
-        let half_w = seg_total_w / 2;
-        for (i, sc) in [StatsScope::AllTime, StatsScope::Last30Days]
-            .into_iter()
-            .enumerate()
-        {
-            let rx = seg_x0 + i as i32 * half_w;
-            let rw = if i == 1 {
+        let part_w = seg_total_w / 3;
+        for (i, sc) in StatsScope::ALL.into_iter().enumerate() {
+            let rx = seg_x0 + i as i32 * part_w;
+            let rw = if i == 2 {
                 (seg_x0 + seg_total_w) - rx
             } else {
-                half_w + 1
+                part_w + 1
             };
             let r = PixelRect::from_xywh(rx, seg_y, rw, seg_h);
             let sel = sc == scope;
@@ -78,7 +88,7 @@ impl Renderer {
             }
             self.draw_text_centered(
                 FontFace::Bold,
-                20.0,
+                19.0,
                 sc.label(),
                 (r.x0 + r.x1) as f32 * 0.5,
                 (r.y0 + r.y1) as f32 * 0.5 - if sel && t.accent != t.seg_active { 1.0 } else { 0.0 },
@@ -91,6 +101,20 @@ impl Renderer {
             });
         }
         self.draw_hline(0, sw, hdr_h - 2, 2, t.ink, full);
+
+        if scope == StatsScope::History {
+            self.render_stats_history_body(
+                ledger,
+                puzzles,
+                history_page,
+                busy,
+                status_message,
+                hdr_h,
+                &mut hits,
+                full,
+            );
+            return hits;
+        }
 
         // 2. KPI Strip — 4 summary boxes across full width
         let margin = 36;
@@ -269,6 +293,300 @@ impl Renderer {
         }
 
         hits
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_stats_history_body(
+        &mut self,
+        ledger: &StatsLedger,
+        puzzles: &[Puzzle],
+        history_page: usize,
+        busy: bool,
+        status_message: Option<&str>,
+        hdr_h: i32,
+        hits: &mut Vec<HitRegion<StatsClick>>,
+        full: PixelRect,
+    ) {
+        let t = self.theme;
+        let sw = self.width as i32;
+        let sh = self.height as i32;
+        let landscape = self.is_landscape();
+        let margin = 36;
+
+        let records = ledger.all_records_newest_first();
+        let starters = starter_folio();
+
+        let status_h = if status_message.is_some() { 48 } else { 0 };
+        let footer_h = 82;
+        let footer_y = sh - footer_h;
+        let list_top = hdr_h + 22;
+        let list_bottom = footer_y - status_h - 10;
+
+        let per_page: usize = if landscape { 14 } else { 12 };
+        let total_pages = records.len().max(1).div_ceil(per_page);
+        let page = history_page.min(total_pages.saturating_sub(1));
+        let start = page * per_page;
+        let end = (start + per_page).min(records.len());
+        let slice = &records[start..end];
+
+        if records.is_empty() {
+            self.draw_text_centered(
+                FontFace::Medium,
+                24.0,
+                "No solved puzzles recorded yet.",
+                sw as f32 * 0.5,
+                ((list_top + list_bottom) / 2) as f32,
+                t.muted,
+                full,
+            );
+        } else if landscape {
+            let gutter = 40;
+            let col_w = (sw - margin * 2 - gutter) / 2;
+            let rows_per_col = 7usize;
+            let avail_h = (list_bottom - list_top).max(rows_per_col as i32 * 84);
+            let row_h = (avail_h / rows_per_col as i32).clamp(84, 124);
+            self.draw_vline(
+                margin + col_w + gutter / 2,
+                list_top,
+                list_bottom,
+                2,
+                t.light_rule,
+                full,
+            );
+            for (i, rec) in slice.iter().enumerate() {
+                let col = i / rows_per_col;
+                let row = i % rows_per_col;
+                let rx = margin + col as i32 * (col_w + gutter);
+                let ry = list_top + row as i32 * row_h;
+                self.draw_history_row(rx, ry, col_w, row_h, rec, puzzles, &starters, busy, hits, full);
+            }
+        } else {
+            let full_w = sw - margin * 2;
+            let avail_h = (list_bottom - list_top).max(12 * 96);
+            let row_h = (avail_h / 12).clamp(96, 122);
+            for (i, rec) in slice.iter().enumerate() {
+                let ry = list_top + i as i32 * row_h;
+                self.draw_history_row(margin, ry, full_w, row_h, rec, puzzles, &starters, busy, hits, full);
+            }
+        }
+
+        if let Some(msg) = status_message {
+            let sy = footer_y - status_h;
+            let srect = PixelRect::from_xywh(0, sy, sw, status_h);
+            self.fill_rect(srect, t.zebra, full);
+            self.draw_hline(0, sw, sy, 1, t.light_rule, full);
+            let fit = self.fit_text_width(FontFace::Medium, 19.0, msg, (sw - 72) as f32);
+            self.draw_text_centered(
+                FontFace::Medium,
+                19.0,
+                &fit,
+                sw as f32 * 0.5,
+                (sy + status_h / 2) as f32,
+                t.ink,
+                srect,
+            );
+        }
+
+        // Pagination footer
+        self.draw_hline(0, sw, footer_y, 2, t.ink, full);
+        let prev_r = PixelRect::from_xywh(margin, footer_y + 15, 168, 52);
+        let can_prev = page > 0;
+        self.stroke_rect(prev_r, if can_prev { 2 } else { 1 }, if can_prev { t.ink } else { t.light_rule }, full);
+        self.draw_text_centered(
+            FontFace::SemiBold,
+            20.0,
+            "Prev Page",
+            (prev_r.x0 + prev_r.x1) as f32 * 0.5,
+            (prev_r.y0 + prev_r.y1) as f32 * 0.5,
+            if can_prev { t.ink } else { t.light_rule },
+            full,
+        );
+        if can_prev {
+            hits.push(HitRegion {
+                rect: prev_r,
+                id: StatsClick::HistoryPrevPage,
+            });
+        }
+
+        let next_r = PixelRect::from_xywh(sw - margin - 168, footer_y + 15, 168, 52);
+        let can_next = page + 1 < total_pages;
+        self.stroke_rect(next_r, if can_next { 2 } else { 1 }, if can_next { t.ink } else { t.light_rule }, full);
+        self.draw_text_centered(
+            FontFace::SemiBold,
+            20.0,
+            "Next Page",
+            (next_r.x0 + next_r.x1) as f32 * 0.5,
+            (next_r.y0 + next_r.y1) as f32 * 0.5,
+            if can_next { t.ink } else { t.light_rule },
+            full,
+        );
+        if can_next {
+            hits.push(HitRegion {
+                rect: next_r,
+                id: StatsClick::HistoryNextPage,
+            });
+        }
+
+        let label = format!(
+            "Page {} / {}  ({} solved)",
+            page + 1,
+            total_pages,
+            records.len()
+        );
+        self.draw_text_centered(
+            FontFace::Medium,
+            21.0,
+            &label,
+            sw as f32 * 0.5,
+            (footer_y + footer_h / 2) as f32,
+            t.ink,
+            full,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_history_row(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        w: i32,
+        h: i32,
+        rec: &crate::stats::SolveRecord,
+        puzzles: &[Puzzle],
+        starters: &[Puzzle],
+        busy: bool,
+        hits: &mut Vec<HitRegion<StatsClick>>,
+        clip: PixelRect,
+    ) {
+        let t = self.theme;
+        let btn_w = 158;
+        let btn_h = 46;
+        let btn_r = PixelRect::from_xywh(x0 + w - btn_w, y0 + (h - btn_h) / 2, btn_w, btn_h);
+        let text_max_w = (w - btn_w - 22).max(120);
+        let text_clip = PixelRect::new(x0, y0, x0 + text_max_w, y0 + h).intersect(clip);
+
+        let title = if rec.title.is_empty() {
+            rec.puzzle_id.as_str()
+        } else {
+            rec.title.as_str()
+        };
+        let badge_w = if rec.pure_solve { 72 } else { 0 };
+        let title_fit = self.fit_text_width(
+            FontFace::SemiBold,
+            23.0,
+            title,
+            (text_max_w - badge_w - 8).max(80) as f32,
+        );
+        let title_y = y0 + h / 2 - 6;
+        self.draw_text(FontFace::SemiBold, 23.0, &title_fit, x0 as f32, title_y as f32, t.ink, text_clip);
+
+        if rec.pure_solve {
+            let tw = self.measure_text(FontFace::SemiBold, 23.0, &title_fit).ceil() as i32;
+            let bx = (x0 + tw + 12).min(x0 + text_max_w - 64);
+            let badge = PixelRect::from_xywh(bx, title_y - 20, 62, 24);
+            self.fill_rect(badge, t.accent, text_clip);
+            self.draw_text_centered(
+                FontFace::Bold,
+                14.0,
+                "PURE",
+                (badge.x0 + badge.x1) as f32 * 0.5,
+                (badge.y0 + badge.y1) as f32 * 0.5,
+                INK_WHITE,
+                text_clip,
+            );
+        }
+
+        let time_str = if rec.best_solve_secs > 0 {
+            format_duration_exact(rec.best_solve_secs)
+        } else {
+            "—".into()
+        };
+        let count_suffix = if rec.solve_count > 1 {
+            format!("  ·  {}×", rec.solve_count)
+        } else {
+            String::new()
+        };
+        let meta_line = format!(
+            "{}×{}  ·  {}  ·  {}  ·  {}{}",
+            rec.width,
+            rec.height,
+            rec.source,
+            rec.last_solved_date,
+            time_str,
+            count_suffix
+        );
+        let meta_fit = self.fit_text_width(FontFace::Regular, 18.0, &meta_line, text_max_w as f32);
+        self.draw_text(
+            FontFace::Regular,
+            18.0,
+            &meta_fit,
+            x0 as f32,
+            (y0 + h / 2 + 24) as f32,
+            t.muted,
+            text_clip,
+        );
+
+        if let Some(idx) = puzzles.iter().position(|p| p.id == rec.puzzle_id) {
+            self.fill_rect(btn_r, t.seg_active, clip);
+            self.draw_text_centered(
+                FontFace::Bold,
+                19.0,
+                "Open",
+                (btn_r.x0 + btn_r.x1) as f32 * 0.5,
+                (btn_r.y0 + btn_r.y1) as f32 * 0.5,
+                INK_WHITE,
+                clip,
+            );
+            hits.push(HitRegion {
+                rect: btn_r,
+                id: StatsClick::OpenPuzzle(idx),
+            });
+        } else if starters.iter().any(|p| p.id == rec.puzzle_id) {
+            self.stroke_rect(btn_r, 2, t.ink, clip);
+            self.draw_text_centered(
+                FontFace::SemiBold,
+                19.0,
+                "Restore",
+                (btn_r.x0 + btn_r.x1) as f32 * 0.5,
+                (btn_r.y0 + btn_r.y1) as f32 * 0.5,
+                t.ink,
+                clip,
+            );
+            hits.push(HitRegion {
+                rect: btn_r,
+                id: StatsClick::RestoreStarter(rec.puzzle_id.clone()),
+            });
+        } else if redownload_import_for(&rec.puzzle_id, rec.source_url.as_deref()).is_some() {
+            let fg = if busy { t.light_rule } else { t.ink };
+            self.stroke_rect(btn_r, if busy { 1 } else { 2 }, fg, clip);
+            self.draw_text_centered(
+                FontFace::SemiBold,
+                18.0,
+                if busy { "Wait..." } else { "Redownload" },
+                (btn_r.x0 + btn_r.x1) as f32 * 0.5,
+                (btn_r.y0 + btn_r.y1) as f32 * 0.5,
+                fg,
+                clip,
+            );
+            if !busy {
+                hits.push(HitRegion {
+                    rect: btn_r,
+                    id: StatsClick::Redownload(rec.puzzle_id.clone()),
+                });
+            }
+        } else {
+            self.draw_text_centered(
+                FontFace::Medium,
+                18.0,
+                "Local",
+                (btn_r.x0 + btn_r.x1) as f32 * 0.5,
+                (btn_r.y0 + btn_r.y1) as f32 * 0.5,
+                t.muted,
+                clip,
+            );
+        }
+
+        self.draw_hline(x0, x0 + w, y0 + h - 1, 1, t.light_rule, clip);
     }
 
     fn draw_stats_size_table(

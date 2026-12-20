@@ -285,13 +285,17 @@ impl SizeBand {
 pub enum StatsScope {
     AllTime,
     Last30Days,
+    History,
 }
 
 impl StatsScope {
+    pub const ALL: [Self; 3] = [Self::AllTime, Self::Last30Days, Self::History];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::AllTime => "All Time",
             Self::Last30Days => "30 Days",
+            Self::History => "History",
         }
     }
 }
@@ -324,6 +328,7 @@ pub struct SolveRecord {
     pub pure_solve: bool,
     pub last_pure: bool,
     pub filled_squares: u32,
+    pub source_url: Option<String>,
 }
 
 impl Default for SolveRecord {
@@ -345,6 +350,7 @@ impl Default for SolveRecord {
             pure_solve: false,
             last_pure: false,
             filled_squares: 0,
+            source_url: None,
         }
     }
 }
@@ -465,6 +471,9 @@ impl StatsLedger {
                 rec.pure_solve |= is_pure;
                 rec.last_pure = is_pure;
                 rec.filled_squares = filled_squares.max(rec.filled_squares);
+                if rec.source_url.is_none() && puzzle.source_url.is_some() {
+                    rec.source_url = puzzle.source_url.clone();
+                }
             }
             None => {
                 self.records.insert(
@@ -486,6 +495,7 @@ impl StatsLedger {
                         pure_solve: is_pure,
                         last_pure: is_pure,
                         filled_squares,
+                        source_url: puzzle.source_url.clone(),
                     },
                 );
             }
@@ -502,10 +512,20 @@ impl StatsLedger {
         }
     }
 
+    pub fn all_records_newest_first(&self) -> Vec<SolveRecord> {
+        let mut recs: Vec<SolveRecord> = self.records.values().cloned().collect();
+        recs.sort_by(|a, b| {
+            b.last_solved_at
+                .cmp(&a.last_solved_at)
+                .then_with(|| a.puzzle_id.cmp(&b.puzzle_id))
+        });
+        recs
+    }
+
     pub fn summarize(&self, scope: StatsScope, today: &LocalDateTime) -> StatsSummary {
         let today_days = today.days_since_epoch();
         let min_day = match scope {
-            StatsScope::AllTime => i64::MIN,
+            StatsScope::AllTime | StatsScope::History => i64::MIN,
             StatsScope::Last30Days => today_days - 29,
         };
 
@@ -513,7 +533,7 @@ impl StatsLedger {
             .records
             .values()
             .filter(|r| match scope {
-                StatsScope::AllTime => true,
+                StatsScope::AllTime | StatsScope::History => true,
                 StatsScope::Last30Days => parse_date_key(&r.last_solved_date)
                     .map(|d| d >= min_day && d <= today_days)
                     .unwrap_or(false),
@@ -547,7 +567,7 @@ impl StatsLedger {
                 all_active_day_nums.push(day_num);
             }
             let in_scope = match scope {
-                StatsScope::AllTime => true,
+                StatsScope::AllTime | StatsScope::History => true,
                 StatsScope::Last30Days => day_num >= min_day && day_num <= today_days,
             };
             if in_scope {
@@ -560,7 +580,7 @@ impl StatsLedger {
             }
         }
         let total_completions: u32 = match scope {
-            StatsScope::AllTime => scoped_records
+            StatsScope::AllTime | StatsScope::History => scoped_records
                 .iter()
                 .map(|r| r.solve_count.max(1))
                 .sum::<u32>()
@@ -695,6 +715,9 @@ impl StatsLedger {
                 }
                 existing.pure_solve |= rec.pure_solve;
                 existing.filled_squares = existing.filled_squares.max(rec.filled_squares);
+                if existing.source_url.is_none() && rec.source_url.is_some() {
+                    existing.source_url = rec.source_url;
+                }
             } else {
                 self.records.insert(new_id.to_string(), rec);
             }

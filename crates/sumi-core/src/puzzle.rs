@@ -65,6 +65,9 @@ pub struct Puzzle {
     /// True for the built-in Starter Folio puzzles compiled into the app.
     #[serde(default)]
     pub built_in: bool,
+    /// Optional origin URL recorded for online puzzles so deleted ones can be re-downloaded from History.
+    #[serde(default)]
+    pub source_url: Option<String>,
     pub width: usize,
     pub height: usize,
     pub row_clues: Vec<Vec<u16>>,
@@ -106,6 +109,7 @@ impl Puzzle {
             added_at: 0,
             disk_folder: None,
             built_in: true,
+            source_url: None,
             width,
             height,
             row_clues,
@@ -264,6 +268,7 @@ impl Puzzle {
             added_at: 0,
             disk_folder: None,
             built_in: false,
+            source_url: None,
             width: w,
             height: h,
             row_clues,

@@ -585,6 +585,7 @@ fn render_visual_snapshots(out_dir: &std::path::Path) {
             added_at: 0,
             disk_folder: None,
             built_in: true,
+            source_url: None,
             width: w,
             height: h,
             row_clues: vec![vec![0]; h],
@@ -726,7 +727,7 @@ fn render_visual_snapshots(out_dir: &std::path::Path) {
     write_ppm(&out_dir.join("p_puzzle_timer_vermilion.ppm"), &renderer);
 
     // 3. Portrait Statistics screen
-    renderer.render_stats_page(&ledger, StatsScope::AllTime, &today);
+    renderer.render_stats_page(&ledger, StatsScope::AllTime, &today, &app.puzzles, 0, false, None);
     write_ppm(&out_dir.join("p_stats_vermilion.ppm"), &renderer);
 
     // 4. Portrait Settings -> Grid & Buttons (including SleepCover & Left-Edge Light Swipe toggles)
@@ -900,7 +901,7 @@ fn render_visual_snapshots(out_dir: &std::path::Path) {
     write_ppm(&out_dir.join("l_puzzle_paperback.ppm"), &renderer);
 
     // 9. Landscape Statistics (2-column split!)
-    renderer.render_stats_page(&ledger, StatsScope::AllTime, &today);
+    renderer.render_stats_page(&ledger, StatsScope::AllTime, &today, &app.puzzles, 0, false, None);
     write_ppm(&out_dir.join("l_stats_vermilion.ppm"), &renderer);
 
     // 10. Landscape Settings -> Buttons (2-column + full-width 4-Way Screen Rotation + SleepCover + Edge Light!)
@@ -916,14 +917,14 @@ fn render_visual_snapshots(out_dir: &std::path::Path) {
     );
     write_ppm(&out_dir.join("l_settings_buttons.ppm"), &renderer);
 
-    // 10a. Landscape Settings 2-option Reset modal
+    // 10a. Landscape Settings Reset & Factory Reset modal
     renderer.render_preferences_page(
         &app.prefs,
         &app.meta,
         ledger.records.len(),
         PrefsTab::Buttons,
         false,
-        Some(false),
+        Some(sumi_core::render::SettingsResetModal::default()),
         None,
         None,
     );

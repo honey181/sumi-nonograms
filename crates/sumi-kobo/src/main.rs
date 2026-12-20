@@ -212,15 +212,9 @@ fn main() {
             }
         }
 
-        // Poll async Wi-Fi bring-up while on Browse Online
+        // Poll async Wi-Fi bring-up while on Browse Online or redownloading from Solved History
         if let Some(connected) = power_ctl.poll_wifi_ready() {
-            if matches!(app.screen, Screen::Online) {
-                if connected {
-                    app.trigger_catalog_search();
-                } else {
-                    app.set_online_status_message("Wi-Fi unavailable — connect in Kobo Settings first");
-                }
-            }
+            app.on_wifi_ready(connected);
         }
 
         // Debounced EPDC wakeup after user activity (matches Nickel's ~2s debounce on MTK)
@@ -420,8 +414,8 @@ fn main() {
             }
         }
 
-        // On-demand Wi-Fi radio lifecycle: ON only while Browse Online is open, OFF everywhere else!
-        let in_online = matches!(app.screen, Screen::Online);
+        // On-demand Wi-Fi radio lifecycle: ON only while Browse Online or History redownload needs it!
+        let in_online = app.needs_wifi();
         if in_online && !was_online_screen {
             was_online_screen = true;
             if power_ctl.set_online_mode(true) {
@@ -439,10 +433,7 @@ fn main() {
             power_ctl.set_frontlight(fl.brightness, fl.warmth);
         }
         // Retry Wi-Fi automatically if the user taps Search/Apply after a previous offline error
-        if app.take_wifi_retry_request()
-            && matches!(app.screen, Screen::Online)
-            && power_ctl.retry_wifi()
-        {
+        if app.take_wifi_retry_request() && app.needs_wifi() && power_ctl.retry_wifi() {
             app.cancel_online_request_for_wifi("Reconnecting to Wi-Fi...");
         }
         // Immediate sleep requested from Frontlight modal ("Sleep Now")

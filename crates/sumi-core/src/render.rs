@@ -216,6 +216,13 @@ pub struct PrefKeypad {
     pub fresh: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SettingsResetModal {
+    pub confirm_all_settings: bool,
+    pub confirm_factory: bool,
+    pub wipe_history: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefClick {
     Back,
@@ -266,6 +273,8 @@ pub enum PrefClick {
     ToggleEdgeFrontlight,
     ResetTabDefaults,
     ResetAllDefaults,
+    ToggleFactoryWipeHistory,
+    FactoryResetApp,
     CloseResetModal,
 }
 
@@ -370,7 +379,7 @@ pub enum OnlineClick {
     SetNonDbSort(NonDbSort),
     ToggleLineLogic,
     ToggleSpoilerFree,
-    ToggleHideSolved,
+    CycleSolvedFilter,
     ResetFilters,
     ApplyFilters,
     PrevPage,
@@ -2585,8 +2594,9 @@ impl Renderer {
             if query.spoiler_free {
                 summary.push_str("  |  Titles Hidden");
             }
-            if query.hide_solved {
-                summary.push_str("  |  Hide Solved");
+            if let Some(lbl) = query.solved_filter.summary_label() {
+                summary.push_str("  |  ");
+                summary.push_str(lbl);
             }
             self.draw_text(
                 FontFace::Medium,
@@ -2617,18 +2627,31 @@ impl Renderer {
         let visible_entries: Vec<(usize, &CatalogEntry)> = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| !query.hide_solved || !meta.is_solved(e.canonical_id()))
+            .filter(|(_, e)| query.solved_filter.matches(meta.is_solved(e.canonical_id())))
             .collect();
 
         let list_clip = PixelRect::new(0, list_top, sw, bottom_limit);
         if visible_entries.is_empty() {
             let empty_msg = if busy {
                 format!("Searching {}...", query.source.host_label())
-            } else if !entries.is_empty() && query.hide_solved {
-                format!(
-                    "Every puzzle on this {} page is already solved — try Next Page.",
-                    query.source.short_name()
-                )
+            } else if !entries.is_empty() {
+                match query.solved_filter {
+                    crate::online::SolvedFilter::Unsolved => format!(
+                        "Every puzzle on this {} page is already solved — try Next Page.",
+                        query.source.short_name()
+                    ),
+                    crate::online::SolvedFilter::SolvedOnly => format!(
+                        "No solved puzzles on this {} page — try Next Page or Stats -> History.",
+                        query.source.short_name()
+                    ),
+                    crate::online::SolvedFilter::Any => {
+                        "No puzzles matched these filters. Try broadening size, tag, or search terms."
+                            .into()
+                    }
+                }
+            } else if query.solved_filter == crate::online::SolvedFilter::SolvedOnly {
+                "No solved puzzles matched here — you can also browse all solves in Stats -> History."
+                    .into()
             } else {
                 "No puzzles matched these filters. Try broadening size, tag, or search terms."
                     .into()
@@ -2803,7 +2826,7 @@ impl Renderer {
 
             let unseen_count = entries
                 .iter()
-                .filter(|e| !query.hide_solved || !meta.is_solved(e.canonical_id()))
+                .filter(|e| query.solved_filter.matches(meta.is_solved(e.canonical_id())))
                 .filter(|e| !local_puzzles.iter().any(|p| p.id == e.canonical_id()))
                 .count();
             let batch_r = PixelRect::from_xywh(sw - 446, bar_y + 15, 224, 52);
@@ -3216,8 +3239,9 @@ impl Renderer {
             id: OnlineClick::ToggleSpoilerFree,
         });
 
-        let hide_s_r = PixelRect::from_xywh(540, row_y, 232, 48);
-        if q.hide_solved {
+        let hide_s_r = PixelRect::from_xywh(540, row_y, 260, 48);
+        let sf_active = q.solved_filter != crate::online::SolvedFilter::Any;
+        if sf_active {
             self.fill_rect(hide_s_r, t.accent, clip);
         } else {
             self.stroke_rect(hide_s_r, 2, t.ink, clip);
@@ -3225,15 +3249,15 @@ impl Renderer {
         self.draw_text_centered(
             FontFace::SemiBold,
             19.0,
-            if q.hide_solved { "Hide Solved: ON" } else { "Hide Solved: OFF" },
+            q.solved_filter.button_label(),
             (hide_s_r.x0 + hide_s_r.x1) as f32 * 0.5,
             (hide_s_r.y0 + hide_s_r.y1) as f32 * 0.5,
-            if q.hide_solved { INK_WHITE } else { t.ink },
+            if sf_active { INK_WHITE } else { t.ink },
             clip,
         );
         hits.push(HitRegion {
             rect: hide_s_r,
-            id: OnlineClick::ToggleHideSolved,
+            id: OnlineClick::CycleSolvedFilter,
         });
 
         let sw = self.width as i32;
@@ -4188,7 +4212,7 @@ impl Renderer {
         stats_solved_count: usize,
         active_tab: PrefsTab,
         confirm_clear_history: bool,
-        reset_modal: Option<bool>,
+        reset_modal: Option<SettingsResetModal>,
         keypad: Option<&PrefKeypad>,
         rotation_note: Option<&str>,
     ) -> Vec<HitRegion<PrefClick>> {
@@ -4302,9 +4326,9 @@ impl Renderer {
         if let Some(kp) = keypad {
             hits.clear();
             self.render_pref_keypad_modal(kp, &mut hits, full);
-        } else if let Some(confirm_all) = reset_modal {
+        } else if let Some(modal) = reset_modal {
             hits.clear();
-            self.render_settings_reset_modal(active_tab, confirm_all, &mut hits, full);
+            self.render_settings_reset_modal(active_tab, modal, &mut hits, full);
         }
 
         hits
@@ -5665,19 +5689,20 @@ impl Renderer {
         });
     }
 
-    /// 2-option Settings Reset modal: resets only the active tab or all 4 tabs (with confirmation).
+    /// Settings & App Reset modal: reset current tab, reset all settings, or Factory Reset
+    /// (with an unchecked-by-default checkbox controlling whether Statistics & Solved History are wiped).
     fn render_settings_reset_modal(
         &mut self,
         active_tab: PrefsTab,
-        confirm_all: bool,
+        modal: SettingsResetModal,
         hits: &mut Vec<HitRegion<PrefClick>>,
         clip: PixelRect,
     ) {
         let t = self.theme;
         let sw = self.width as i32;
         let sh = self.height as i32;
-        let box_w = 640.min(sw - 72);
-        let box_h = 340;
+        let box_w = 668.min(sw - 72);
+        let box_h = 546;
         let x0 = (sw - box_w) / 2;
         let y0 = (sh - box_h) / 2;
         let rect = PixelRect::from_xywh(x0, y0, box_w, box_h);
@@ -5687,7 +5712,7 @@ impl Renderer {
         self.draw_text(
             FontFace::Bold,
             28.0,
-            "Reset Settings",
+            "Reset Settings & App",
             (x0 + 30) as f32,
             (y0 + 52) as f32,
             t.ink,
@@ -5711,14 +5736,14 @@ impl Renderer {
         self.draw_hline(x0, rect.x1, y0 + 82, 2, t.ink, clip);
 
         // Option 1: Reset current tab only
-        let tab_r = PixelRect::from_xywh(x0 + 28, y0 + 104, box_w - 56, 92);
+        let tab_r = PixelRect::from_xywh(x0 + 28, y0 + 104, box_w - 56, 88);
         self.fill_rect(tab_r, t.seg_active, clip);
         self.draw_text(
             FontFace::Bold,
             24.0,
             &format!("Reset {} Tab Only", active_tab.label()),
             (tab_r.x0 + 22) as f32,
-            (tab_r.y0 + 40) as f32,
+            (tab_r.y0 + 38) as f32,
             INK_WHITE,
             clip,
         );
@@ -5727,7 +5752,7 @@ impl Renderer {
             18.0,
             "Restores defaults on this page and keeps all other tabs untouched",
             (tab_r.x0 + 22) as f32,
-            (tab_r.y0 + 70) as f32,
+            (tab_r.y0 + 67) as f32,
             t.on_dark_muted,
             clip,
         );
@@ -5737,8 +5762,8 @@ impl Renderer {
         });
 
         // Option 2: Reset all settings (two-tap confirm)
-        let all_r = PixelRect::from_xywh(x0 + 28, y0 + 214, box_w - 56, 92);
-        if confirm_all {
+        let all_r = PixelRect::from_xywh(x0 + 28, y0 + 208, box_w - 56, 88);
+        if modal.confirm_all_settings {
             self.fill_rect(all_r, t.alert, clip);
         } else {
             self.stroke_rect(all_r, 2, t.ink, clip);
@@ -5746,14 +5771,14 @@ impl Renderer {
         self.draw_text(
             FontFace::Bold,
             24.0,
-            if confirm_all {
+            if modal.confirm_all_settings {
                 "Tap Again to Reset All Settings"
             } else {
                 "Reset All Settings"
             },
             (all_r.x0 + 22) as f32,
-            (all_r.y0 + 40) as f32,
-            if confirm_all { INK_WHITE } else { t.ink },
+            (all_r.y0 + 38) as f32,
+            if modal.confirm_all_settings { INK_WHITE } else { t.ink },
             clip,
         );
         self.draw_text(
@@ -5761,13 +5786,94 @@ impl Renderer {
             18.0,
             "Restores Pen, Grid, Buttons, and Style preferences to defaults",
             (all_r.x0 + 22) as f32,
-            (all_r.y0 + 70) as f32,
-            if confirm_all { t.on_dark_muted } else { t.muted },
+            (all_r.y0 + 67) as f32,
+            if modal.confirm_all_settings { t.on_dark_muted } else { t.muted },
             clip,
         );
         hits.push(HitRegion {
             rect: all_r,
             id: PrefClick::ResetAllDefaults,
+        });
+
+        // Divider before Factory Reset section
+        self.draw_hline(x0 + 28, rect.x1 - 28, y0 + 318, 2, t.light_rule, clip);
+
+        // Checkbox (unchecked by default): Also wipe Statistics & Solved History
+        let cb_row = PixelRect::from_xywh(x0 + 28, y0 + 336, box_w - 56, 66);
+        let cb = PixelRect::from_xywh(cb_row.x0 + 4, cb_row.y0 + 18, 30, 30);
+        if modal.wipe_history {
+            self.fill_rect(cb, t.alert, clip);
+            self.draw_text_centered(
+                FontFace::Bold,
+                22.0,
+                "×",
+                (cb.x0 + cb.x1) as f32 * 0.5,
+                (cb.y0 + cb.y1) as f32 * 0.5,
+                INK_WHITE,
+                clip,
+            );
+        } else {
+            self.stroke_rect(cb, 2, t.ink, clip);
+        }
+        self.draw_text(
+            FontFace::SemiBold,
+            21.0,
+            "Also wipe Statistics & Solved History",
+            (cb.x1 + 16) as f32,
+            (cb_row.y0 + 32) as f32,
+            t.ink,
+            cb_row,
+        );
+        self.draw_text(
+            FontFace::Regular,
+            17.0,
+            "Unchecked by default — preserves your solve records & best times",
+            (cb.x1 + 16) as f32,
+            (cb_row.y0 + 56) as f32,
+            t.muted,
+            cb_row,
+        );
+        hits.push(HitRegion {
+            rect: cb_row,
+            id: PrefClick::ToggleFactoryWipeHistory,
+        });
+
+        // Option 3: Factory Reset App (two-tap confirm)
+        let fac_r = PixelRect::from_xywh(x0 + 28, y0 + 422, box_w - 56, 94);
+        if modal.confirm_factory {
+            self.fill_rect(fac_r, t.alert, clip);
+        } else {
+            self.stroke_rect(fac_r, 2, t.ink, clip);
+        }
+        self.draw_text(
+            FontFace::Bold,
+            24.0,
+            if modal.confirm_factory {
+                "Tap Again to Factory Reset App"
+            } else {
+                "Factory Reset App"
+            },
+            (fac_r.x0 + 22) as f32,
+            (fac_r.y0 + 40) as f32,
+            if modal.confirm_factory { INK_WHITE } else { t.ink },
+            clip,
+        );
+        self.draw_text(
+            FontFace::Regular,
+            18.0,
+            if modal.wipe_history {
+                "Clears EVERYTHING: sheets, downloads, folders, settings & stats"
+            } else {
+                "Clears sheets, downloads, folders & settings; keeps stats & history"
+            },
+            (fac_r.x0 + 22) as f32,
+            (fac_r.y0 + 70) as f32,
+            if modal.confirm_factory { t.on_dark_muted } else { t.muted },
+            clip,
+        );
+        hits.push(HitRegion {
+            rect: fac_r,
+            id: PrefClick::FactoryResetApp,
         });
     }
 

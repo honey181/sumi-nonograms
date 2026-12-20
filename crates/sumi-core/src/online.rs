@@ -424,6 +424,49 @@ impl DirectImport {
     }
 }
 
+/// Filter mode for solved puzzles in Browse Online.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SolvedFilter {
+    #[default]
+    Any,
+    Unsolved,
+    SolvedOnly,
+}
+
+impl SolvedFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Any => Self::Unsolved,
+            Self::Unsolved => Self::SolvedOnly,
+            Self::SolvedOnly => Self::Any,
+        }
+    }
+
+    pub fn button_label(self) -> &'static str {
+        match self {
+            Self::Any => "Solved: Any",
+            Self::Unsolved => "Solved: Unsolved",
+            Self::SolvedOnly => "Solved: Solved Only",
+        }
+    }
+
+    pub fn summary_label(self) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::Unsolved => Some("Unsolved Only"),
+            Self::SolvedOnly => Some("Solved Only"),
+        }
+    }
+
+    pub fn matches(self, is_solved: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Unsolved => !is_solved,
+            Self::SolvedOnly => is_solved,
+        }
+    }
+}
+
 /// Live search / browse query across all 3 online sources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowseQuery {
@@ -449,8 +492,8 @@ pub struct BrowseQuery {
 
     /// Hides puzzle titles in catalog results so artwork isn't spoiled before solving.
     pub spoiler_free: bool,
-    /// Hides puzzles already present in your permanent solved history.
-    pub hide_solved: bool,
+    /// Filters results against your permanent solved history (`Any`, `Unsolved`, or `SolvedOnly`).
+    pub solved_filter: SolvedFilter,
     /// Zero-based UI page index.
     pub page: u32,
 }
@@ -470,7 +513,7 @@ impl Default for BrowseQuery {
             nondb_collection: NonDbCollection::All,
             nondb_sort: NonDbSort::Collection,
             spoiler_free: false,
-            hide_solved: false,
+            solved_filter: SolvedFilter::Any,
             page: 0,
         }
     }
@@ -622,7 +665,7 @@ pub enum OnlineEvent {
     },
     Progress(String),
     PuzzleDownloaded {
-        puzzle: Puzzle,
+        puzzle: Box<Puzzle>,
         auto_open: bool,
     },
     BatchFinished {
@@ -812,15 +855,47 @@ fn build_agent() -> ureq::Agent {
 // ASYNC CATALOG SEARCH & DOWNLOAD WORKERS
 // =============================================================================
 
+/// Resolves a redownload target from a permanent `SolveRecord` ID and optional origin URL.
+pub fn redownload_import_for(puzzle_id: &str, source_url: Option<&str>) -> Option<DirectImport> {
+    if let Some(id_str) = puzzle_id.strip_prefix("webpbn-") {
+        if let Ok(id) = id_str.parse::<u32>() {
+            return Some(DirectImport::WebPbn(id));
+        }
+    }
+    if let Some(url) = source_url {
+        if let Some(imp) = parse_direct_import(url, OnlineSource::WebPbn) {
+            return Some(imp);
+        }
+    }
+    if let Some(hex) = puzzle_id.strip_prefix("hanjiestar-") {
+        if hex.len() == 24 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let lower = hex.to_ascii_lowercase();
+            return Some(DirectImport::HanjieStar {
+                id_hex: lower.clone(),
+                url: format!("https://www.hanjie-star.com/en-us/picross-puzzles/p/{}", lower),
+            });
+        }
+    }
+    None
+}
+
 /// Fetches a live filtered catalog page from the selected source in a background thread.
 pub fn spawn_catalog_search(query: BrowseQuery) -> Receiver<OnlineEvent> {
+    spawn_catalog_search_with_solved(query, HashSet::new())
+}
+
+/// Fetches a live filtered catalog page while applying `solved_filter` across full local indexes (Nonogram-DB).
+pub fn spawn_catalog_search_with_solved(
+    query: BrowseQuery,
+    solved_ids: HashSet<String>,
+) -> Receiver<OnlineEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let agent = build_agent();
         match query.source {
             OnlineSource::WebPbn => run_webpbn_search(&agent, &query, &tx),
             OnlineSource::HanjieStar => run_hanjiestar_search(&agent, &query, &tx),
-            OnlineSource::NonogramDb => run_nonogramdb_search(&agent, &query, &tx),
+            OnlineSource::NonogramDb => run_nonogramdb_search(&agent, &query, &solved_ids, &tx),
         }
     });
     rx
@@ -984,6 +1059,7 @@ fn fetch_nonogramdb_tree(agent: &ureq::Agent) -> Result<Vec<CatalogEntry>, Strin
 fn run_nonogramdb_search(
     agent: &ureq::Agent,
     query: &BrowseQuery,
+    solved_ids: &HashSet<String>,
     tx: &mpsc::Sender<OnlineEvent>,
 ) {
     let _ = tx.send(OnlineEvent::Progress(
@@ -1014,6 +1090,7 @@ fn run_nonogramdb_search(
                 || e.extra_meta.to_ascii_lowercase().contains(&needle)
                 || e.canonical_id.to_ascii_lowercase().contains(&needle)
         })
+        .filter(|e| query.solved_filter.matches(solved_ids.contains(&e.canonical_id)))
         .collect();
 
     match query.nondb_sort {
@@ -1091,7 +1168,10 @@ pub fn spawn_fetch_entry(
                     let _ = tx.send(OnlineEvent::Error(format!("Save failed: {}", e)));
                     return;
                 }
-                let _ = tx.send(OnlineEvent::PuzzleDownloaded { puzzle, auto_open });
+                let _ = tx.send(OnlineEvent::PuzzleDownloaded {
+                    puzzle: Box::new(puzzle),
+                    auto_open,
+                });
             }
             Err(e) => {
                 let _ = tx.send(OnlineEvent::Error(format!("{}: {}", label, e)));
@@ -1107,6 +1187,7 @@ pub fn spawn_fetch_direct(
     data_dir: PathBuf,
     next_number: u32,
     require_line_logic: bool,
+    auto_open: bool,
 ) -> Receiver<OnlineEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -1167,8 +1248,8 @@ pub fn spawn_fetch_direct(
                     return;
                 }
                 let _ = tx.send(OnlineEvent::PuzzleDownloaded {
-                    puzzle,
-                    auto_open: true,
+                    puzzle: Box::new(puzzle),
+                    auto_open,
                 });
             }
             Err(e) => {
@@ -1226,7 +1307,7 @@ pub fn spawn_fetch_batch(
                         added += 1;
                         if tx
                             .send(OnlineEvent::PuzzleDownloaded {
-                                puzzle,
+                                puzzle: Box::new(puzzle),
                                 auto_open: false,
                             })
                             .is_err()
@@ -1291,6 +1372,7 @@ fn fetch_and_verify_entry(
                 puzzle.difficulty = (d.round() as u8).clamp(1, 5);
             }
             puzzle.added_at = now_unix_secs();
+            puzzle.source_url = Some(format!("https://webpbn.com/play.cgi?id={}", webpbn_id));
             Ok(puzzle)
         }
         OnlineSource::HanjieStar => {
@@ -1314,6 +1396,7 @@ fn fetch_and_verify_entry(
                 puzzle.difficulty = (d.round() as u8).clamp(1, 5);
             }
             puzzle.added_at = now_unix_secs();
+            puzzle.source_url = Some(entry.fetch_target.clone());
             Ok(puzzle)
         }
         OnlineSource::NonogramDb => {
@@ -1333,6 +1416,7 @@ fn fetch_and_verify_entry(
                 puzzle.title = entry.title.clone();
             }
             puzzle.added_at = now_unix_secs();
+            puzzle.source_url = Some(entry.fetch_target.clone());
             Ok(puzzle)
         }
     }
@@ -1715,6 +1799,7 @@ pub fn parse_webpbn_xml(
         added_at: 0,
         disk_folder: None,
         built_in: false,
+        source_url: None,
         width,
         height,
         row_clues,
@@ -1944,6 +2029,7 @@ pub fn parse_hanjiestar_puzzle_html(
         added_at: 0,
         disk_folder: None,
         built_in: false,
+        source_url: None,
         width,
         height,
         row_clues,
